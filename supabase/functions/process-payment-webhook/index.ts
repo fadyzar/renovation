@@ -1,6 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import Stripe from "npm:stripe@14.21.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { insertOnce, ownerNotificationForCheckout, ownerNotificationForFailedPayment } from "./notifications.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -59,21 +60,12 @@ Deno.serve(async (req: Request) => {
           .update({ status: "completed", mock_tx_id: session.payment_intent as string })
           .eq("project_id", meta.project_id)
           .eq("status", "pending");
-
-        // Notify owner
-        if (meta.owner_id) {
-          await supabase.from("notifications").insert({
-            user_id: meta.owner_id,
-            type: "project_update",
-            title: "Payment Confirmed",
-            message: "Your payment was confirmed by Stripe. Project is now active!",
-            metadata: {
-              project_id: meta.project_id,
-              session_id: session.id,
-            },
-          });
-        }
       }
+
+      // Notify the owner once per session, and only for money Stripe says
+      // was actually collected (see notifications.ts).
+      const note = ownerNotificationForCheckout(session);
+      if (note) await insertOnce(supabase, note);
     }
 
     if (event.type === "payment_intent.succeeded") {
@@ -98,15 +90,8 @@ Deno.serve(async (req: Request) => {
 
       console.warn(`PaymentIntent failed: ${pi.id}`, lastError?.message);
 
-      if (meta.owner_id) {
-        await supabase.from("notifications").insert({
-          user_id: meta.owner_id,
-          type: "project_update",
-          title: "Payment Failed",
-          message: `Your payment could not be processed: ${lastError?.message || "Card declined"}. Please try again.`,
-          metadata: { project_id: meta.project_id, payment_intent_id: pi.id },
-        });
-      }
+      const note = ownerNotificationForFailedPayment(pi);
+      if (note) await insertOnce(supabase, note);
     }
 
     return new Response(
