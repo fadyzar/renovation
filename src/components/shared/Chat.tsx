@@ -3,6 +3,106 @@ import { Send, X, MessageCircle, FileText, Image as ImageIcon, CheckCheck, Check
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 
+/*
+ * Chat attachments live in the PRIVATE `chat-attachments` bucket (app
+ * migration 20261027140000_chat_attachments.sql). `messages.attachment_url`
+ * holds `storage://chat-attachments/<conversation_id>/<sender_uid>/<file>`,
+ * never a URL; it is turned into a 1-hour signed URL when drawn. Storage RLS
+ * admits an upload only under the sender's own folder inside a conversation
+ * they belong to, and only images (jpeg/png/heic/webp, 10 MB).
+ */
+const CHAT_BUCKET = 'chat-attachments';
+const CHAT_REF_PREFIX = `storage://${CHAT_BUCKET}/`;
+const CHAT_MIME = ['image/jpeg', 'image/png', 'image/heic', 'image/webp'];
+
+function chatRefPath(value?: string): string | null {
+  if (!value || !value.startsWith(CHAT_REF_PREFIX)) return null;
+  const path = value.slice(CHAT_REF_PREFIX.length);
+  return path.split('/').length === 3 && !path.includes('..') ? path : null;
+}
+
+const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+/** Resolves an attachment_url to something an <img>/<a> can load, or null. */
+function useAttachmentUrl(value?: string): { url: string | null; loading: boolean } {
+  const path = chatRefPath(value);
+  const direct = !path && value && /^https?:\/\//i.test(value) ? value : null;
+  const [url, setUrl] = useState<string | null>(() => {
+    const hit = path ? signedUrlCache.get(path) : undefined;
+    return hit && hit.expiresAt > Date.now() + 60_000 ? hit.url : null;
+  });
+  const [loading, setLoading] = useState(!!path && !url);
+
+  useEffect(() => {
+    if (!path) return;
+    const hit = signedUrlCache.get(path);
+    if (hit && hit.expiresAt > Date.now() + 60_000) {
+      setUrl(hit.url);
+      setLoading(false);
+      return;
+    }
+    let live = true;
+    setLoading(true);
+    supabase.storage.from(CHAT_BUCKET).createSignedUrl(path, 3600).then(({ data }) => {
+      if (!live) return;
+      if (data?.signedUrl) {
+        signedUrlCache.set(path, { url: data.signedUrl, expiresAt: Date.now() + 3600_000 });
+        setUrl(data.signedUrl);
+      }
+      setLoading(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [path]);
+
+  return { url: direct ?? url, loading };
+}
+
+/**
+ * One attachment. Old app builds stored the sender's local `file://` path,
+ * which no other device can open: those, and anything that fails to load,
+ * show "Photo unavailable" instead of a broken image or a dead link.
+ */
+function MessageAttachment({ message, isOwn }: { message: Message; isOwn: boolean }) {
+  const { url, loading } = useAttachmentUrl(message.attachment_url);
+  const [failed, setFailed] = useState(false);
+  const isImage =
+    message.attachment_type === 'image' ||
+    (!message.attachment_type && !!chatRefPath(message.attachment_url));
+
+  if (loading) {
+    return <div className="w-52 h-36 rounded-lg mb-1 bg-black/10 animate-pulse" />;
+  }
+  if (!url || failed) {
+    return (
+      <div className={`flex items-center gap-2 p-2 rounded-lg text-sm ${isOwn ? 'bg-blue-800/30' : 'bg-gray-200'}`}>
+        <ImageIcon className="w-5 h-5" />
+        <span>Photo unavailable</span>
+      </div>
+    );
+  }
+  return isImage ? (
+    <img
+      src={url}
+      alt={message.attachment_name || 'Attached image'}
+      className="max-w-full rounded-lg mb-1"
+      style={{ maxHeight: '300px' }}
+      onError={() => setFailed(true)}
+    />
+  ) : (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={`flex items-center gap-2 p-2 rounded-lg ${isOwn ? 'bg-blue-800/30' : 'bg-gray-200'}`}
+    >
+      <FileText className="w-5 h-5" />
+      <span className="text-sm truncate">{message.attachment_name || 'File'}</span>
+    </a>
+  );
+}
+
 interface Message {
   id: string;
   conversation_id?: string;
@@ -264,25 +364,29 @@ export function Chat({ conversationId, projectId, contractorId, onClose }: ChatP
     }
   }
 
-  async function uploadFile(file: File): Promise<string | null> {
+  async function uploadFile(file: File, conversationId: string): Promise<string | null> {
     if (!profile?.id) return null;
+    // The bucket accepts images only; anything else would be refused by
+    // storage after the user waited for the upload.
+    if (!CHAT_MIME.includes(file.type)) {
+      alert('Only photos (JPEG, PNG, HEIC or WebP) can be sent in chat.');
+      return null;
+    }
 
     try {
       setUploading(true);
-      const fileExt = file.name.split('.').pop();
-      const fileName = `${profile.id}/${Date.now()}.${fileExt}`;
+      const fileExt = (file.name.split('.').pop() || 'jpg').toLowerCase();
+      // <conversation>/<sender>/<random>.<ext> — the storage policy checks
+      // both folders. No upsert: clients have no UPDATE permission.
+      const fileName = `${conversationId}/${profile.id}/${crypto.randomUUID()}.${fileExt}`;
 
       const { error: uploadError } = await supabase.storage
-        .from('chat-attachments')
-        .upload(fileName, file);
+        .from(CHAT_BUCKET)
+        .upload(fileName, file, { contentType: file.type, upsert: false });
 
       if (uploadError) throw uploadError;
 
-      const { data: { publicUrl } } = supabase.storage
-        .from('chat-attachments')
-        .getPublicUrl(fileName);
-
-      return publicUrl;
+      return `${CHAT_REF_PREFIX}${fileName}`;
     } catch (error) {
       console.error('Error uploading file:', error);
       return null;
@@ -301,7 +405,7 @@ export function Chat({ conversationId, projectId, contractorId, onClose }: ChatP
     let attachmentName: string | null = null;
 
     if (selectedFile) {
-      attachmentUrl = await uploadFile(selectedFile);
+      attachmentUrl = await uploadFile(selectedFile, conversation.id);
       if (!attachmentUrl) return;
       attachmentType = selectedFile.type.startsWith('image/') ? 'image' :
                        selectedFile.type.startsWith('video/') ? 'video' : 'file';
@@ -571,26 +675,7 @@ export function Chat({ conversationId, projectId, contractorId, onClose }: ChatP
                   >
                     {message.attachment_url && (
                       <div className="mb-2">
-                        {message.attachment_type === 'image' ? (
-                          <img
-                            src={message.attachment_url}
-                            alt={message.attachment_name || 'Attached image'}
-                            className="max-w-full rounded-lg mb-1"
-                            style={{ maxHeight: '300px' }}
-                          />
-                        ) : (
-                          <a
-                            href={message.attachment_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={`flex items-center gap-2 p-2 rounded-lg ${
-                              isOwn ? 'bg-blue-800/30' : 'bg-gray-200'
-                            }`}
-                          >
-                            <FileText className="w-5 h-5" />
-                            <span className="text-sm truncate">{message.attachment_name || 'File'}</span>
-                          </a>
-                        )}
+                        <MessageAttachment message={message} isOwn={isOwn} />
                       </div>
                     )}
                     {message.content && (
@@ -707,7 +792,7 @@ export function Chat({ conversationId, projectId, contractorId, onClose }: ChatP
               }
             }}
             className="hidden"
-            accept="image/*,video/*,.pdf,.doc,.docx,.txt"
+            accept="image/jpeg,image/png,image/heic,image/webp"
           />
           <button
             onClick={() => fileInputRef.current?.click()}
